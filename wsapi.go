@@ -122,6 +122,10 @@ func (s *Session) OpenContext(parent context.Context) error {
 	if err != nil {
 		s.log(LogError, "error connecting to gateway %s, %s", s.gateway, err)
 		s.gateway = "" // clear cached gateway
+		// Retry through the general Gateway: a Resume it rejects with Op 9
+		// discards the session, so an unreachable resume endpoint cannot
+		// strand later Opens.
+		s.resumeGatewayURL = ""
 		s.wsConn = nil // Just to be safe.
 		return err
 	}

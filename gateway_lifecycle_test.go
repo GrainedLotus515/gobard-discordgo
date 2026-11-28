@@ -211,3 +211,39 @@ func testRejectedResume(t *testing.T, reject func(*websocket.Conn), check func(e
 		t.Fatalf("second open sent op %d, want identify", op)
 	}
 }
+
+func TestOpenUnreachableResumeEndpointFallsBackToGateway(t *testing.T) {
+	resumed := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		resumed <- struct{}{}
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer server.Close()
+	unreachable := httptest.NewServer(http.NotFoundHandler())
+	unreachableURL := "ws" + strings.TrimPrefix(unreachable.URL, "http")
+	unreachable.Close()
+	s, err := New("Bot fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown()
+	s.gateway, s.resumeGatewayURL, s.sessionID = "ws"+strings.TrimPrefix(server.URL, "http"), unreachableURL, "kept"
+	atomic.StoreInt64(s.sequence, 42)
+	if err := s.Open(); err == nil {
+		t.Fatal("unreachable resume endpoint opened")
+	}
+	s.gateway = "ws" + strings.TrimPrefix(server.URL, "http") // Stands in for the REST Gateway lookup.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = s.OpenContext(ctx) // The fixture never sends Hello.
+	select {
+	case <-resumed:
+	case <-time.After(time.Second):
+		t.Fatal("next Open retried the unreachable resume endpoint")
+	}
+}
