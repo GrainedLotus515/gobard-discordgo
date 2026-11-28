@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,4 +128,69 @@ func TestOpenCallerCancellationDoesNotWaitForHello(t *testing.T) {
 		t.Fatal("canceled open stuck")
 	}
 	_ = s.Shutdown()
+}
+
+func TestOpenRejectedResumeReturnsAndNextOpenIdentifies(t *testing.T) {
+	ops := make(chan int, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(map[string]interface{}{"op": 10, "d": map[string]interface{}{"heartbeat_interval": 45000}})
+		var request struct {
+			Op int `json:"op"`
+		}
+		if err := conn.ReadJSON(&request); err != nil {
+			return
+		}
+		ops <- request.Op
+		if request.Op == 6 {
+			_ = conn.WriteJSON(map[string]interface{}{"op": 9, "d": false})
+		} else {
+			_ = conn.WriteJSON(map[string]interface{}{"op": 0, "t": "READY", "s": 1, "d": map[string]interface{}{"session_id": "fresh", "user": map[string]interface{}{"id": "1"}}})
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	s, err := New("Bot fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown()
+	url := "ws" + strings.TrimPrefix(server.URL, "http")
+	s.gateway, s.resumeGatewayURL, s.sessionID = url, url, "expired"
+	atomic.StoreInt64(s.sequence, 42)
+
+	opened := make(chan error, 1)
+	go func() { opened <- s.Open() }()
+	select {
+	case err := <-opened:
+		if !errors.Is(err, ErrInvalidSession) {
+			t.Fatalf("rejected resume returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open deadlocked on Op 9")
+	}
+	if op := <-ops; op != 6 {
+		t.Fatalf("first open sent op %d, want resume", op)
+	}
+	s.RLock()
+	retained := s.wsConn != nil || s.sessionID != "" || s.resumeGatewayURL != ""
+	s.RUnlock()
+	if retained || atomic.LoadInt64(s.sequence) != 0 {
+		t.Fatal("rejected session retained socket or resume state")
+	}
+
+	if err := s.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if op := <-ops; op != 2 {
+		t.Fatalf("second open sent op %d, want identify", op)
+	}
 }
