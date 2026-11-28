@@ -143,6 +143,7 @@ func (s *Session) OpenContext(parent context.Context) error {
 		// when exiting with an error :)  Maybe someone has a better
 		// way :)
 		if err != nil {
+			s.discardRejectedResume(err)
 			s.wsConn.Close()
 			s.wsConn = nil
 		}
@@ -641,6 +642,19 @@ func (s *Session) openingEvent(messageType int, message []byte) (*Event, error) 
 	return s.processEvent(e, message)
 }
 
+// discardRejectedResume drops resume state when Discord closed the opening
+// handshake with 4007 (invalid sequence) or 4009 (session timed out), so the
+// next Open identifies instead of resending a rejected Resume. OpenContext
+// holds the Session lock.
+func (s *Session) discardRejectedResume(err error) {
+	var closed *websocket.CloseError
+	if errors.As(err, &closed) && (closed.Code == 4007 || closed.Code == 4009) {
+		s.resumeGatewayURL = ""
+		s.sessionID = ""
+		atomic.StoreInt64(s.sequence, 0)
+	}
+}
+
 // decodeEvent decompresses and decodes one Gateway message.
 func (s *Session) decodeEvent(messageType int, message []byte) (*Event, error) {
 
@@ -673,9 +687,6 @@ func (s *Session) decodeEvent(messageType int, message []byte) (*Event, error) {
 	if err = decoder.Decode(&e); err != nil {
 		s.log(LogError, "error decoding websocket message, %s", err)
 		return e, err
-	}
-	if e == nil {
-		return nil, errors.New("empty gateway message")
 	}
 	return e, nil
 }

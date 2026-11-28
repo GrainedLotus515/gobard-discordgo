@@ -11,7 +11,8 @@ substitute for joining. Automatic reconnect has a three-attempt finite budget.
 An Op 7 or Op 9 answering the opening handshake returns ErrGatewayReconnect or
 ErrInvalidSession from OpenContext instead of closing the Session under the
 lock OpenContext holds, which deadlocked. Op 9 that is not resumable discards
-the resume state first, so the owner's next OpenContext identifies afresh.
+the resume state first, so the owner's next OpenContext identifies afresh. A
+handshake closed with 4007 or 4009 also discards the rejected resume state.
 
 Callbacks must return cooperatively. This patch does not own caller-spawned
 goroutines or the SDK's legacy voice connections. GoBard uses SyncEvents=true,

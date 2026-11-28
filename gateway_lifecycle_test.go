@@ -131,6 +131,22 @@ func TestOpenCallerCancellationDoesNotWaitForHello(t *testing.T) {
 }
 
 func TestOpenRejectedResumeReturnsAndNextOpenIdentifies(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reject func(*websocket.Conn)
+		check  func(error) bool
+	}{
+		{"op9", func(c *websocket.Conn) { _ = c.WriteJSON(map[string]interface{}{"op": 9, "d": false}) },
+			func(err error) bool { return errors.Is(err, ErrInvalidSession) }},
+		{"close4009", func(c *websocket.Conn) {
+			_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(4009, "Session timed out"))
+		}, func(err error) bool { return websocket.IsCloseError(err, 4009) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testRejectedResume(t, tc.reject, tc.check) })
+	}
+}
+
+func testRejectedResume(t *testing.T, reject func(*websocket.Conn), check func(error) bool) {
 	ops := make(chan int, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -147,7 +163,7 @@ func TestOpenRejectedResumeReturnsAndNextOpenIdentifies(t *testing.T) {
 		}
 		ops <- request.Op
 		if request.Op == 6 {
-			_ = conn.WriteJSON(map[string]interface{}{"op": 9, "d": false})
+			reject(conn)
 		} else {
 			_ = conn.WriteJSON(map[string]interface{}{"op": 0, "t": "READY", "s": 1, "d": map[string]interface{}{"session_id": "fresh", "user": map[string]interface{}{"id": "1"}}})
 		}
@@ -162,7 +178,6 @@ func TestOpenRejectedResumeReturnsAndNextOpenIdentifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Shutdown()
 	url := "ws" + strings.TrimPrefix(server.URL, "http")
 	s.gateway, s.resumeGatewayURL, s.sessionID = url, url, "expired"
 	atomic.StoreInt64(s.sequence, 42)
@@ -171,12 +186,14 @@ func TestOpenRejectedResumeReturnsAndNextOpenIdentifies(t *testing.T) {
 	go func() { opened <- s.Open() }()
 	select {
 	case err := <-opened:
-		if !errors.Is(err, ErrInvalidSession) {
+		if !check(err) {
 			t.Fatalf("rejected resume returned %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("Open deadlocked on Op 9")
+		// Not joined: a deadlocked Open would also wedge Shutdown.
+		t.Fatal("Open deadlocked on rejected resume")
 	}
+	defer s.Shutdown()
 	if op := <-ops; op != 6 {
 		t.Fatalf("first open sent op %d, want resume", op)
 	}
