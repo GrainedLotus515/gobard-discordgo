@@ -38,6 +38,15 @@ var ErrWSNotFound = errors.New("no websocket connection exists")
 // more than the total shard count
 var ErrWSShardBounds = errors.New("ShardID must be less than ShardCount")
 
+// ErrInvalidSession means Discord answered the opening handshake with Op 9.
+// A non-resumable session's resume state is discarded first, so the next
+// Open identifies afresh. The socket is closed; the owner should retry.
+var ErrInvalidSession = errors.New("gateway session invalidated during opening")
+
+// ErrGatewayReconnect means Discord answered the opening handshake with Op 7.
+// The socket is closed; the owner should retry.
+var ErrGatewayReconnect = errors.New("gateway requested reconnect during opening")
+
 type resumePacket struct {
 	Op   int `json:"op"`
 	Data struct {
@@ -113,6 +122,10 @@ func (s *Session) OpenContext(parent context.Context) error {
 	if err != nil {
 		s.log(LogError, "error connecting to gateway %s, %s", s.gateway, err)
 		s.gateway = "" // clear cached gateway
+		// Retry through the general Gateway: a Resume it rejects with Op 9
+		// discards the session, so an unreachable resume endpoint cannot
+		// strand later Opens.
+		s.resumeGatewayURL = ""
 		s.wsConn = nil // Just to be safe.
 		return err
 	}
@@ -134,6 +147,7 @@ func (s *Session) OpenContext(parent context.Context) error {
 		// when exiting with an error :)  Maybe someone has a better
 		// way :)
 		if err != nil {
+			s.discardRejectedResume(err)
 			s.wsConn.Close()
 			s.wsConn = nil
 		}
@@ -145,7 +159,7 @@ func (s *Session) OpenContext(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	e, err := s.onEvent(mt, m)
+	e, err := s.openingEvent(mt, m)
 	if err != nil {
 		return err
 	}
@@ -215,7 +229,7 @@ func (s *Session) OpenContext(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	e, err = s.onEvent(mt, m)
+	e, err = s.openingEvent(mt, m)
 	if err != nil {
 		return err
 	}
@@ -599,6 +613,54 @@ func (s *Session) requestGuildMembers(data requestGuildMembersData) (err error) 
 // If you use the AddHandler() function to register a handler for the
 // "OnEvent" event then all events will be passed to that handler.
 func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
+	e, err := s.decodeEvent(messageType, message)
+	if err != nil {
+		return e, err
+	}
+	return s.processEvent(e, message)
+}
+
+// openingEvent handles a handshake message while OpenContext holds the Session
+// lock. processEvent answers Op 7 and Op 9 by closing the Session, which takes
+// that same lock and would deadlock, so they are rejected here instead. The
+// caller's deferred cleanup closes the socket.
+func (s *Session) openingEvent(messageType int, message []byte) (*Event, error) {
+	e, err := s.decodeEvent(messageType, message)
+	if err != nil {
+		return e, err
+	}
+	switch e.Operation {
+	case 7:
+		s.log(LogInformational, "Op7 during opening, closing for reconnect")
+		return e, ErrGatewayReconnect
+	case 9:
+		var resumable bool
+		if json.Unmarshal(e.RawData, &resumable) != nil || !resumable {
+			s.log(LogInformational, "Op9 during opening, discarding resume information")
+			s.resumeGatewayURL = ""
+			s.sessionID = ""
+			atomic.StoreInt64(s.sequence, 0)
+		}
+		return e, ErrInvalidSession
+	}
+	return s.processEvent(e, message)
+}
+
+// discardRejectedResume drops resume state when Discord closed the opening
+// handshake with 4007 (invalid sequence) or 4009 (session timed out), so the
+// next Open identifies instead of resending a rejected Resume. OpenContext
+// holds the Session lock.
+func (s *Session) discardRejectedResume(err error) {
+	var closed *websocket.CloseError
+	if errors.As(err, &closed) && (closed.Code == 4007 || closed.Code == 4009) {
+		s.resumeGatewayURL = ""
+		s.sessionID = ""
+		atomic.StoreInt64(s.sequence, 0)
+	}
+}
+
+// decodeEvent decompresses and decodes one Gateway message.
+func (s *Session) decodeEvent(messageType int, message []byte) (*Event, error) {
 
 	var err error
 	var reader io.Reader
@@ -630,6 +692,12 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 		s.log(LogError, "error decoding websocket message, %s", err)
 		return e, err
 	}
+	return e, nil
+}
+
+// processEvent acts on one decoded Gateway message.
+func (s *Session) processEvent(e *Event, message []byte) (*Event, error) {
+	var err error
 
 	s.log(LogDebug, "Op: %d, Seq: %d, Type: %s, Data: %s\n\n", e.Operation, e.Sequence, e.Type, string(e.RawData))
 
